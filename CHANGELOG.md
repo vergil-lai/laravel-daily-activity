@@ -1,5 +1,21 @@
 # Release Notes
 
+## v1.1.1 - 2026-12-17
+
+通过 Composer 安装或升级时，请使用 `v1.1.1` 或更高版本。Packagist 保留了 `v1.1.0` 首次发布时的源码，该版本缺少 GitHub 发布说明中的活跃用户筛选和留存统计接口。
+
+### 修复
+
+- 补齐 Composer 安装包中的 `whereActivityOn()`、`whereActivityBetween()`、`whereActivityThisWeek()`、`whereActivityThisMonth()`、`whereActivityOnAll()` 和 `activityRetention()`。
+- 调整活动区间查询作用域的调用方式，兼容最低依赖组合下的 Larastan 静态分析。
+
+### 升级
+
+```bash
+composer require vergil-lai/laravel-daily-activity:^1.1.1
+```
+无需新增表、执行迁移或重建已有位图。
+
 ## v1.1.0 - 2026-12-17
 
 Laravel Daily Activity 现在可以直接从年度位图筛选活跃用户，并用一条 SQL 统计多个周期的留存率。已有用户无需新增表、执行迁移或重建历史数据。
