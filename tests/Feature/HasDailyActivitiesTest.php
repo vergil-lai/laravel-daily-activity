@@ -11,6 +11,7 @@ use VergilLai\DailyActivity\DailyActivity;
 use VergilLai\DailyActivity\Tests\Fixtures\Models\ConnectedSubject;
 use VergilLai\DailyActivity\Tests\Fixtures\Models\CustomDailyActivity;
 use VergilLai\DailyActivity\Tests\Fixtures\Models\ExternalDailyActivity;
+use VergilLai\DailyActivity\Tests\Fixtures\Models\OtherSubject;
 use VergilLai\DailyActivity\Tests\Fixtures\Models\Subject;
 use VergilLai\DailyActivity\Tests\Fixtures\Models\UlidSubject;
 use VergilLai\DailyActivity\Tests\Fixtures\Models\UuidSubject;
@@ -36,11 +37,57 @@ it('delegates recording and statistics and exposes both relationship directions'
     expect($subject->dailyActivities->first()->subject->is($subject))->toBeTrue();
 });
 
+it('filters subjects by action, year, day and morph type in one query', function () {
+    $first = Subject::create();
+    $second = Subject::create();
+    $other = Subject::create();
+    $first->recordDailyActivity('login');
+    $second->recordDailyActivity('login');
+    $other->recordDailyActivity('login', '2026-10-21');
+    $other->recordDailyActivity('login', '2025-10-22');
+    $other->recordDailyActivity('check-in');
+    OtherSubject::findOrFail($other->id)->recordDailyActivity('login');
+
+    $this->expectsDatabaseQueryCount(1);
+    expect(Subject::whereActivityOn('login')->orderByDesc('id')->pluck('id')->all())
+        ->toBe([$second->id, $first->id]);
+});
+
+it('checks individual bits across byte boundaries and leap years', function () {
+    $subject = Subject::create();
+    foreach (['2024-01-01', '2024-01-03', '2024-01-04', '2024-01-08', '2024-02-29', '2024-12-31'] as $date) {
+        $subject->recordDailyActivity('login', $date);
+    }
+
+    foreach ([1, 2, 3, 4, 5, 6, 7, 8, 9, 59, 60, 61, 365, 366] as $day) {
+        $date = CarbonImmutable::parse('2024-01-01')->addDays($day - 1);
+        expect(Subject::whereActivityOn('login', $date->toDateString())->exists())
+            ->toBe($subject->hasActivityOn('login', $date));
+    }
+});
+
+it('uses the application timezone for today and explicit instants', function () {
+    config()->set('app.timezone', 'Asia/Shanghai');
+    $instant = CarbonImmutable::parse('2025-12-31 16:01:00 UTC');
+    CarbonImmutable::setTestNow($instant);
+    $subject = Subject::create();
+    $subject->recordDailyActivity('login', '2026-01-01');
+
+    expect(Subject::whereActivityOn('login')->count())->toBe(1);
+    expect(Subject::query()->whereKey($subject)->whereActivityOn('login', $instant)->paginate(20)->total())->toBe(1);
+    expect(Subject::whereActivityOn('login', '2025-12-31')->exists())->toBeFalse();
+});
+
+it('rejects invalid actions when filtering subjects', function () {
+    expect(fn () => Subject::whereActivityOn('Invalid action'))->toThrow(InvalidArgumentException::class);
+});
+
 it('uses morph map aliases', function () {
     Relation::enforceMorphMap(['person' => Subject::class]);
     $subject = Subject::create();
     $subject->recordDailyActivity('login');
     expect(DailyActivity::firstOrFail()->subject_type)->toBe('person');
+    expect(Subject::whereActivityOn('login')->sole()->is($subject))->toBeTrue();
     expect($subject->currentActivityStreak('login'))->toBe(1);
     expect(DailyActivity::firstOrFail()->subject->is($subject))->toBeTrue();
 });
@@ -53,6 +100,7 @@ it('uses the configured model and table for every trait method', function () {
     expect($subject->currentActivityStreak('login'))->toBe(1);
     expect($subject->longestActivityStreak('login'))->toBe(1);
     expect($subject->dailyActivities->first())->toBeInstanceOf(CustomDailyActivity::class);
+    expect(Subject::whereActivityOn('login')->sole()->is($subject))->toBeTrue();
     expect($subject->recordDailyActivity('login', '2025-12-31'))->toBeTrue();
     expect($subject->hasActivityOn('login', '2025-12-31'))->toBeTrue();
     expect($subject->currentWeekActivity('login')['2026-10-22'])->toBeTrue();
@@ -92,6 +140,9 @@ it('supports published migrations adapted to uuidMorphs or ulidMorphs', function
     $subject = $model::create();
     expect($subject->recordDailyActivity('login'))->toBeTrue();
     expect($subject->recordDailyActivity('login'))->toBeFalse();
+    expect($model::whereActivityOn('login')->sole()->is($subject))->toBeTrue();
+    expect($model::whereActivityOnAll('login', ['2026-10-22'])->sole()->is($subject))->toBeTrue();
+    expect($model::activityRetention('login', '2026-10-22')['total'])->toBe(1);
     expect($subject->currentActivityStreak('login'))->toBe(1);
     expect($subject->longestActivityStreak('login'))->toBe(1);
     expect($subject->dailyActivities->first()->subject->is($subject))->toBeTrue();
@@ -129,6 +180,9 @@ it('inherits subject connections without retaining state and respects explicit a
     expect(DB::connection('second')->table('daily_activities')->count())->toBe(1);
     config()->set('daily-activity.model', ExternalDailyActivity::class);
     expect($second->recordDailyActivity('configured'))->toBeTrue();
+    expect(fn () => Subject::on('second')->whereActivityOn('configured'))->toThrow(InvalidArgumentException::class);
+    expect(fn () => Subject::on('second')->whereActivityOnAll('configured', ['2026-10-22']))->toThrow(InvalidArgumentException::class);
+    expect(fn () => Subject::on('second')->activityRetention('configured', '2026-10-22'))->toThrow(InvalidArgumentException::class);
     expect($second->currentActivityStreak('configured'))->toBe(1);
     expect($second->longestActivityStreak('configured'))->toBe(1);
     expect($second->currentWeekActivity('configured')['2026-10-22'])->toBeTrue();

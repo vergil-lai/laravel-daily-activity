@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace VergilLai\DailyActivity\Concerns;
 
+use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
 use InvalidArgumentException;
@@ -21,6 +23,99 @@ trait HasDailyActivities
     public function dailyActivities(): MorphMany
     {
         return $this->morphMany($this->dailyActivityModel()::class, 'subject');
+    }
+
+    /**
+     * 筛选在指定日期标记了对应活动的主体，省略日期时使用应用时区的今天。
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
+    public function scopeWhereActivityOn(Builder $query, string $action, CarbonInterface|string|null $date = null): Builder
+    {
+        $date ??= CarbonImmutable::now(config('app.timezone', 'UTC'));
+
+        return $this->scopeWhereActivityBetween($query, $action, $date, $date);
+    }
+
+    /**
+     * 筛选在起止日期内至少有一天标记了对应活动的主体，包含首尾两天。
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
+    public function scopeWhereActivityBetween(Builder $query, string $action, CarbonInterface|string $start, CarbonInterface|string $end): Builder
+    {
+        $this->activityForQuery($query);
+
+        return $query->whereHas('dailyActivities', function (Builder $activities) use ($action, $start, $end): void {
+            $activities->markedBetween($action, $start, $end);
+        });
+    }
+
+    /**
+     * 筛选在所有指定日期均标记了对应活动的主体。
+     *
+     * @param  Builder<static>  $query
+     * @param  array<CarbonInterface|string>  $dates
+     * @return Builder<static>
+     */
+    public function scopeWhereActivityOnAll(Builder $query, string $action, array $dates): Builder
+    {
+        $this->activityForQuery($query)->requireAllDates($query, $action, $dates);
+
+        return $query;
+    }
+
+    /**
+     * 统计首日有活动的主体在第 N 天后的留存人数和百分比。
+     *
+     * @param  Builder<static>  $query
+     * @param  int|array<int>  $days
+     * @return array{total: int, retained: int, rate: float|null}|array<int, array{total: int, retained: int, rate: float|null}>
+     */
+    public function scopeActivityRetention(Builder $query, string $action, CarbonInterface|string $date, int|array $days = 1): array
+    {
+        return $this->activityForQuery($query)->retentionFor($query, $action, $date, $days);
+    }
+
+    /** @param Builder<static> $query */
+    private function activityForQuery(Builder $query): DailyActivity
+    {
+        $activity = $this->dailyActivityModel();
+        $activity->setConnection($activity->getConnectionName() ?? $query->getModel()->getConnectionName());
+
+        if ($activity->getConnection() !== $query->getConnection()) {
+            throw new InvalidArgumentException('Activity scopes require the subject and activity to use the same connection.');
+        }
+
+        return $activity;
+    }
+
+    /**
+     * 筛选本周一至周日至少有一天标记了对应活动的主体。
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
+    public function scopeWhereActivityThisWeek(Builder $query, string $action): Builder
+    {
+        $now = CarbonImmutable::now(config('app.timezone', 'UTC'));
+
+        return $this->scopeWhereActivityBetween($query, $action, $now->startOfWeek(CarbonInterface::MONDAY), $now->endOfWeek(CarbonInterface::SUNDAY));
+    }
+
+    /**
+     * 筛选本月内至少有一天标记了对应活动的主体。
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
+    public function scopeWhereActivityThisMonth(Builder $query, string $action): Builder
+    {
+        $now = CarbonImmutable::now(config('app.timezone', 'UTC'));
+
+        return $this->scopeWhereActivityBetween($query, $action, $now->startOfMonth(), $now->endOfMonth());
     }
 
     /**

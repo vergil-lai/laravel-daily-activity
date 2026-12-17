@@ -10,13 +10,15 @@
     <a href="https://packagist.org/packages/vergil-lai/laravel-daily-activity"><img src="https://img.shields.io/packagist/dt/vergil-lai/laravel-daily-activity.svg?style=flat-square" alt="总下载量"></a>
 </p>
 
-基于 **Bitmap（位图）** 的 Laravel 每日活动记录扩展包。**每天只用 1 bit，每个主体、每种活动一整年的活动状态仅需 46 字节位图**，支持签到、补签、活动日历和连续天数统计。
+基于 **Bitmap（位图）** 的 Laravel 每日活动记录扩展包。**每天只用 1 bit，每个主体、每种活动一整年的活动状态仅需 46 字节位图**，支持签到、补签、活动日历、连续天数、活跃用户和留存率统计。
 
 ## 核心特性
 
 - **按年压缩存储**：将全年的每日活动状态放入一个固定 46 字节的位图，每个主体、活动类型和年份只占一行记录，减少逐日记录带来的行与索引开销。
 - **按天去重**：同一天的同一种活动只标记一次，首次标记返回 `true`，重复标记返回 `false`；当天访问多次也只计一个活动日。
 - **活动日历与天数统计**：查询指定区间、本周或本月的每日状态、活动总天数和最长连续天数，也可统计当前连续天数及历史最长连续天数。
+- **按日期筛选主体**：查询某天、本周、本月或指定区间内登录过的用户，支持去重计数和分页。
+- **多日筛选与留存率**：查询指定日期都登录过的用户，或一次统计首日用户在多个目标日期的回访人数和比例。
 - **指定日期与补签**：默认记录今天，也可传入指定日期，补签后自动纳入活动天数与连续天数统计。
 - **接入 Eloquent 模型**：通过 `HasDailyActivities` trait 接入用户等已持久化模型，以多态关联区分主体，以 `login`、`check-in` 等标识区分活动类型。
 - **缓存与并发保护**：缓存减少重复标记的数据库访问，唯一约束和比较后更新保护并发写入；事务中的成功缓存延迟至最外层事务提交后写入。
@@ -45,6 +47,7 @@
 | --- | --- |
 | 每日签到与补签 | 标记 `check-in`，展示本月签到日历、累计签到天数和连续签到天数 |
 | 登录活跃记录 | 登录成功时标记 `login`，查询某个用户在指定区间内的活跃日期与天数 |
+| 活跃人数与留存率 | 按业务定义标记 `active`，统计日活、周活、月活及首日用户在指定日期的回访率 |
 | 学习、阅读或运动打卡 | 分别标记 `study`、`read`、`workout`，独立统计各类习惯的活动日与连续记录 |
 | 每日任务完成记录 | 用 `task:daily` 等活动标识记录当天是否完成，查询本周完成天数 |
 | 活动日历与热力图 | 获取日期到布尔值的映射，展示“当天是否活跃”的日历或两级热力图 |
@@ -143,6 +146,89 @@ $user->currentWeekActivity('login', format: 'd/m/Y');
 
 `currentWeekActivity()` 按应用时区查询本周，固定以周一开始、周日结束，包含尚未到来的日期，模型对应方法为 `currentWeekFor($subject, $action, $format = 'Y-m-d')`。
 
+### 按日期或区间查询登录用户
+
+在用户登录成功时调用 `$user->recordDailyActivity('login')`。使用了 `HasDailyActivities` 的模型可通过 `whereActivityOn($action, $date = null)` 筛选当天有该活动的主体。省略日期或传入 `null` 时，默认查询应用时区的今天。
+
+```php
+$users = User::whereActivityOn('login')->get(); // 今天登录过的用户
+$count = User::whereActivityOn('login')->count(); // 今天登录过的用户数，每人只计一次
+
+$page = User::whereActivityOn('login', '2026-10-01')
+    ->orderBy('id')
+    ->paginate(20);
+
+// 区间内至少登录过一天的用户，包含起止日期，可跨年
+$users = User::whereActivityBetween('login', '2025-12-29', '2026-01-04')->get();
+
+// 本周和本月的去重登录人数
+$weekly = User::whereActivityThisWeek('login')->count();
+$monthly = User::whereActivityThisMonth('login')->count();
+```
+
+区间内任意一天有标记即命中。同一主体即使多日或跨年登录，也只匹配一次。`whereActivityThisWeek()` 覆盖本周一至周日，`whereActivityThisMonth()` 覆盖本月第一天至最后一天，均包含已标记的未来日期。如需最近 7 天或截至今天的统计，请用 `whereActivityBetween()` 明确指定起止日期。
+
+如果用户保持登录状态也能使用系统，单看 `login` 会漏掉当天没有重新登录的用户。可以在用户完成符合业务定义的操作时调用 `$user->recordDailyActivity('active')`，再按同一口径统计活跃人数：
+
+```php
+$dau = User::whereActivityOn('active')->count();        // 今天
+$wau = User::whereActivityThisWeek('active')->count();  // 本自然周
+$mau = User::whereActivityThisMonth('active')->count(); // 本自然月
+```
+
+日期可以是字符串或 `Carbon\CarbonInterface` 实例，按 `app.timezone` 换算。起始日期晚于结束日期时会抛出 `InvalidArgumentException`。这些作用域返回 Eloquent 查询构建器，可以继续追加筛选条件。主体和活动模型必须使用同一数据库连接，跨连接调用会抛出 `InvalidArgumentException`。
+
+MySQL、PostgreSQL 和 SQLite 均通过一个关联子查询在数据库内检查年度位图。区间查询批量比较完整字节，首尾按位掩码判断，跨年时合并处理中间年份。查询条件数量不随天数增长，也无需将位图加载到 PHP。现有索引无法直接定位某一天的位，查询大量主体时仍需检查候选记录。
+
+### 查询多个日期都登录过的用户
+
+`whereActivityOnAll($action, $dates)` 要求主体在每个指定日期都有该活动。日期可以不连续，支持跨年。日期数组不能为空，元素可以是日期字符串或 `Carbon\CarbonInterface` 实例。按应用时区换算后，重复日期只检查一次。
+
+```php
+// 同时在这三天登录过的用户
+$users = User::whereActivityOnAll('login', [
+    '2025-12-31', '2026-01-01', '2026-01-07',
+])->orderBy('id')->paginate(20);
+```
+
+每个年份只生成一个关联子查询，同一字节内的日期会合并掩码（SQLite 按半字节合并）。如需匹配区间内任意一天，请用 `whereActivityBetween()`。
+
+### 统计次日和多周期留存率
+
+`activityRetention($action, $date, $days = 1)` 统计首日有该活动的主体中，有多少在 **N 个日历日后当天** 再次发生同一活动。首日由 `$date` 指定，曾经登录过的老用户也计入首日登录人数。例如，5 月 30 日的 7 日留存只看 6 月 6 日是否回访，中间几天无需连续登录。
+
+```php
+// 5 月 30 日登录的用户中，有多少人在 5 月 31 日再次登录
+$nextDay = User::activityRetention('login', '2026-05-30');
+// 例如 ['total' => 16226, 'retained' => 253, 'rate' => 1.56]
+
+// 一条 SQL 同时统计多个周期，结果以相隔天数为键
+$report = User::activityRetention('login', '2026-05-30', days: [1, 3, 7, 14, 30]);
+$day7 = $report[7]; // 例如 ['total' => 16226, 'retained' => 210, 'rate' => 1.29]
+
+// 如需查看第 7 天回访的具体用户，用相同的两个日期筛选名单
+$users = User::whereActivityOnAll('login', ['2026-05-30', '2026-06-06'])
+    ->orderBy('id')
+    ->paginate(20);
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `total` | 满足主体筛选条件且首日有活动的人数 |
+| `retained` | 上述人群中在目标日期再次发生同一活动的人数 |
+| `rate` | `retained / total × 100`，四舍五入到小数点后两位。例如 `1.56` 表示 1.56%。首日无人时两项人数均为 `0`，留存率为 `null` |
+
+传入正整数时直接返回一组统计。传入非空正整数数组时，结果以天数为键，重复周期自动合并。即使只传入 `[7]`，也要用 `$report[7]` 取值。
+
+可以在调用 `activityRetention()` 之前筛选主体。例如，如果注册时也记录了 `register`，以下查询将首日人群限定为当天注册且当天登录的用户：
+
+```php
+$nextDay = User::whereActivityOn('register', '2026-05-30')
+    ->activityRetention('login', '2026-05-30');
+```
+
+`activityRetention()` 直接执行一条 SQL，通过条件聚合同时计算首日人数和各周期回访人数。主体和活动模型须使用同一数据库连接。跨年时，每个额外年份只左连接一次，次年没有记录的主体仍计入首日人数。目标日期尚未到来时，查询也会按已有标记计算，建议在目标日结束后再解读该周期的留存率。
+
 ### 活动总天数与区间最长连续天数
 
 以下六个统计方法均返回整数，连续活动时长以天为单位：
@@ -227,6 +313,22 @@ $table->ulidMorphs('subject'); // ULID 主键
 记录活动时通过写连接读取数据，冲突重试时也如此，以避免副本延迟。统计使用常规查询连接，并遵循宿主应用的读写一致性设置。即使没有缓存，数据库唯一约束和二进制比较后设置（compare-and-set）更新也能保留并发标记。比较失败时会重新加载数据并重试，最多尝试五次，之后抛出 `RuntimeException`，避免静默丢弃事件。批量记录会绕过逐行触发的 Eloquent 更新事件。此机制不需要长时间的内部事务或行锁支持。
 
 如果调用方处于尚未提交的事务中，成功缓存仅在最外层事务提交后写入。事务回滚不会写入成功缓存。数据库错误会向上传播；发生死锁、SQLite busy/snapshot 错误或重试次数耗尽时，调用方必须重试**整个外层事务**。返回的布尔值表示本次调用是否设置了对应位，并不表示外层事务已经提交。
+
+## 百万用户留存查询性能
+
+以下结果来自 100 万名模拟用户，每人一条 2026 年的 `login` 年度位图，全年随机标记 6 次，允许同日重复。5 月 30 日有 16,226 人登录，其中 253 人在次日再次登录，次日留存率为 1.56%。所有方案均沿用现有表和索引。
+
+| 查询内容 | MySQL 8.0.46 | PostgreSQL 17.4 | SQLite 3.54.1 |
+| --- | ---: | ---: | ---: |
+| 两天均登录的人数，串联两次 `whereActivityOn()` | 1,282.68 ms | 152.71 ms | 739.47 ms |
+| 两天均登录的人数，使用 `whereActivityOnAll()` | 1,209.61 ms | 52.25 ms | 682.84 ms |
+| 次日留存，分别查询首日人数与次日回访人数 | 2,572.96 ms | 245.39 ms | 1,426.91 ms |
+| 次日留存，使用 `activityRetention()` | 1,283.62 ms | 93.09 ms | 288.10 ms |
+| 同时统计第 1、3、7、14、30 天留存，使用 `activityRetention()` | 1,251.65 ms | 92.97 ms | 296.79 ms |
+
+表中为预热后 5 轮 Eloquent 调用的中位耗时。前两行只统计回访人数，后三行同时统计首日人数和回访人数。本次各周期均在同一年内，五周期查询与单周期查询共用首日筛选，两者耗时接近。
+
+测试环境为 Apple M1 Pro、PHP 8.6.0、Laravel 13.38.0。MySQL 和 PostgreSQL 分别运行在限 4 核、2 GiB 内存的 ARM64 Docker 容器中，InnoDB 缓冲池和 PostgreSQL `shared_buffers` 均设为 1 GiB。SQLite 使用本地文件。实际耗时受数据分布、缓存和执行计划影响。
 
 ## 更新日志
 

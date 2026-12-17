@@ -223,12 +223,7 @@ class DailyActivity extends Model
     public function dateRangeFor(Model $subject, string $action, CarbonInterface|string $start, CarbonInterface|string $end, string $format = 'Y-m-d'): array
     {
         $query = $this->queryFor($subject, $action);
-        $start = $this->activityDate($start);
-        $end = $this->activityDate($end);
-
-        if ($start->greaterThan($end)) {
-            throw new InvalidArgumentException('The start date must be on or before the end date.');
-        }
+        [$start, $end] = $this->activityRange($start, $end);
 
         $rows = $query->whereBetween('year', [$start->year, $end->year])->get(['year', 'days'])->keyBy('year');
         $result = [];
@@ -381,6 +376,248 @@ class DailyActivity extends Model
     }
 
     /**
+     * 在数据库中筛选已标记目标日期的年度位图。
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
+    public function scopeMarkedOn(Builder $query, string $action, CarbonInterface|string|null $date = null): Builder
+    {
+        $date ??= CarbonImmutable::now(config('app.timezone', 'UTC'));
+
+        return $this->scopeMarkedBetween($query, $action, $date, $date);
+    }
+
+    /**
+     * 按年度拆分区间，中间完整年份共用条件，查询大小不随天数增长。
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
+    public function scopeMarkedBetween(Builder $query, string $action, CarbonInterface|string $start, CarbonInterface|string $end): Builder
+    {
+        $this->validateAction($action);
+        [$start, $end] = $this->activityRange($start, $end);
+        $year = $query->qualifyColumn('year');
+        $query->where($query->qualifyColumn('action'), $action);
+
+        if ($start->year === $end->year) {
+            $query->where($year, $start->year);
+            $this->whereMarkedBits($query, $start->dayOfYear - 1, $end->dayOfYear - 1);
+
+            return $query;
+        }
+
+        return $query->whereBetween($year, [$start->year, $end->year])
+            ->where(function (Builder $years) use ($year, $start, $end): void {
+                $years->where(function (Builder $first) use ($year, $start): void {
+                    $first->where($year, $start->year);
+                    $this->whereMarkedBits($first, $start->dayOfYear - 1, $start->daysInYear - 1);
+                })->orWhere(function (Builder $last) use ($year, $end): void {
+                    $last->where($year, $end->year);
+                    $this->whereMarkedBits($last, 0, $end->dayOfYear - 1);
+                });
+
+                if ($end->year - $start->year > 1) {
+                    $range = [$start->year + 1, $end->year - 1];
+                    $years->orWhere(function (Builder $middle) use ($year, $range): void {
+                        $middle->whereBetween($year, $range);
+                        $this->whereMarkedBits($middle, 0, 364);
+                    })->orWhere(function (Builder $leap) use ($year, $range): void {
+                        // 第 366 位仅在闰年有效，最后两个填充位始终忽略。
+                        $leap->whereBetween($year, $range)
+                            ->whereRaw('year % 4 = 0 AND (year % 100 <> 0 OR year % 400 = 0)');
+                        $this->whereMarkedBits($leap, 365, 365);
+                    });
+                }
+            });
+    }
+
+    /**
+     * 每年只检查一条关联记录，同一字节内的多个日期合并为一个掩码。
+     *
+     * @param  Builder<covariant Model>  $subjects
+     * @param  array<mixed>  $dates  待校验的日期列表。
+     */
+    public function requireAllDates(Builder $subjects, string $action, array $dates): void
+    {
+        $this->validateAction($action);
+
+        if ($dates === []) {
+            throw new InvalidArgumentException('At least one activity date is required.');
+        }
+
+        $years = [];
+        foreach ($dates as $date) {
+            if (! is_string($date) && ! $date instanceof CarbonInterface) {
+                throw new InvalidArgumentException('Each activity date must be a string or Carbon instance.');
+            }
+            $day = $this->activityDate($date);
+            [$position, $mask] = $this->bitPosition($day);
+            $years[$day->year][$position] = ($years[$day->year][$position] ?? 0) | $mask;
+        }
+
+        $sql = $this->maskedValueSql().' = ?';
+        foreach ($years as $year => $masks) {
+            $subjects->whereHas('dailyActivities', function (Builder $activities) use ($year, $action, $sql, $masks): void {
+                $activities->where('action', $action)->where('year', $year);
+                foreach ($masks as $position => $mask) {
+                    $activities->whereRaw($sql, [$position, $mask, $mask]);
+                }
+            });
+        }
+    }
+
+    /**
+     * 在首日活动记录上做条件聚合，每个额外年份只左连接一次，缺失记录仍计入分母。
+     *
+     * @param  Builder<covariant Model>  $subjects
+     * @param  int|array<mixed>  $days  待校验的留存周期。
+     * @return array{total: int, retained: int, rate: float|null}|array<int, array{total: int, retained: int, rate: float|null}>
+     */
+    public function retentionFor(Builder $subjects, string $action, CarbonInterface|string $date, int|array $days = 1): array
+    {
+        $start = $this->activityDate($date);
+        $targets = [];
+        foreach ((array) $days as $offset) {
+            if (! is_int($offset) || $offset < 1) {
+                throw new InvalidArgumentException('Retention periods must be positive integers.');
+            }
+            $targets[$offset] = $start->addDays($offset);
+        }
+
+        if ($targets === []) {
+            throw new InvalidArgumentException('At least one retention period is required.');
+        }
+
+        $subject = $subjects->getModel();
+        // 主体筛选单独成组，避免已有的 orWhere 绕过关联主键条件。
+        $eligible = (clone $subjects)->reorder()->select($subject->getQualifiedKeyName());
+        $matchingSubjects = $this->getConnection()->query()->fromSub($eligible, 'eligible')
+            ->whereColumn('eligible.'.$subject->getKeyName(), $this->qualifyColumn('subject_id'));
+        $cohort = $this->newQuery()->markedOn($action, $start)
+            ->where('subject_type', $subject->getMorphClass())
+            ->whereExists($matchingSubjects)
+            ->selectRaw('COUNT(*) AS total');
+
+        $joined = [];
+        foreach ($targets as $offset => $target) {
+            $year = $target->year;
+            $column = 'days';
+
+            if ($year !== $start->year) {
+                $column = sprintf('days_%d', $year);
+
+                if (! isset($joined[$year])) {
+                    $other = $this->newQuery()->select('subject_id', 'days as '.$column)
+                        ->where('subject_type', $subject->getMorphClass())->where('action', $action)->where('year', $year);
+                    $cohort->leftJoinSub($other, 'y'.$year, 'y'.$year.'.subject_id', '=', $this->qualifyColumn('subject_id'));
+                    $joined[$year] = true;
+                }
+            }
+
+            $cohort->getQuery()
+                ->addSelect(new RetentionCount($this->maskedValueSql(), $column, $offset))
+                ->addBinding($this->bitPosition($target), 'select');
+        }
+
+        $row = $cohort->toBase()->first();
+        $total = (int) $row->total;
+        $results = [];
+        foreach ($targets as $offset => $target) {
+            $retained = (int) $row->{'d'.$offset};
+            $results[$offset] = [
+                'total' => $total,
+                'retained' => $retained,
+                'rate' => $total === 0 ? null : round(100 * $retained / $total, 2),
+            ];
+        }
+
+        return is_int($days) ? $results[$days] : $results;
+    }
+
+    /** @return array{int, int} SQL 位置和日期掩码。 */
+    private function bitPosition(CarbonImmutable $day): array
+    {
+        $driver = $this->getConnection()->getDriverName();
+        $width = $driver === 'sqlite' ? 4 : 8;
+        $offset = $day->dayOfYear - 1;
+
+        return [intdiv($offset, $width) + ($driver === 'pgsql' ? 0 : 1), 1 << ($width - 1 - $offset % $width)];
+    }
+
+    /** @return literal-string */
+    private function maskedValueSql(): string
+    {
+        return match ($this->getConnection()->getDriverName()) {
+            'mysql', 'mariadb' => '(ASCII(SUBSTRING(days, ?, 1)) & ?)',
+            'pgsql' => '(get_byte(days, ?) & ?)',
+            'sqlite' => "((instr('0123456789ABCDEF', substr(hex(days), ?, 1)) - 1) & ?)",
+            default => throw new RuntimeException('Unsupported database driver for activity scopes.'),
+        };
+    }
+
+    /**
+     * 完整字节一次比较，首尾用掩码排除区间外的位。SQLite 按十六进制半字节处理。
+     *
+     * @param  Builder<static>  $query
+     */
+    private function whereMarkedBits(Builder $query, int $first, int $last): void
+    {
+        $driver = $this->getConnection()->getDriverName();
+        $query->where(function (Builder $bits) use ($driver, $first, $last): void {
+            $width = $driver === 'sqlite' ? 4 : 8;
+            $full = (1 << $width) - 1;
+            $from = intdiv($first, $width);
+            $to = intdiv($last, $width);
+            $left = $full >> ($first % $width);
+            $right = $full & ($full << ($width - 1 - $last % $width));
+            $maskSql = $this->maskedValueSql().' <> 0';
+            $base = $driver === 'pgsql' ? 0 : 1;
+
+            if ($from === $to) {
+                $bits->whereRaw($maskSql, [$from + $base, $left & $right]);
+
+                return;
+            }
+
+            if ($left !== $full) {
+                $bits->orWhereRaw($maskSql, [$from + $base, $left]);
+                $from++;
+            }
+
+            if ($right !== $full) {
+                $bits->orWhereRaw($maskSql, [$to + $base, $right]);
+                $to--;
+            }
+
+            if ($from <= $to) {
+                $length = $to - $from + 1;
+                $sql = match ($driver) {
+                    'mysql', 'mariadb' => 'SUBSTRING(days, ?, ?) <> UNHEX(?)',
+                    'pgsql' => "substr(days, ?, ?) <> decode(?, 'hex')",
+                    'sqlite' => 'substr(hex(days), ?, ?) <> ?',
+                    default => throw new RuntimeException('Unsupported database driver for activity scopes.'),
+                };
+                $bits->orWhereRaw($sql, [$from + 1, $length, str_repeat('0', $length * intdiv($width, 4))]);
+            }
+        });
+    }
+
+    /** @return array{CarbonImmutable, CarbonImmutable} */
+    private function activityRange(CarbonInterface|string $start, CarbonInterface|string $end): array
+    {
+        $from = $this->activityDate($start);
+        $to = $start === $end ? $from : $this->activityDate($end);
+
+        if ($from->greaterThan($to)) {
+            throw new InvalidArgumentException('The start date must be on or before the end date.');
+        }
+
+        return [$from, $to];
+    }
+
+    /**
      * 将日期转换为应用时区下当天零点的不可变对象，不修改传入对象。
      *
      * @param  CarbonInterface|string  $date  目标日期，按应用时区解析。
@@ -406,15 +643,20 @@ class DailyActivity extends Model
             throw new InvalidArgumentException('The activity subject must be persisted and have a primary key.');
         }
 
-        if (! preg_match('/\A[a-z0-9._:-]{1,64}\z/', $action)) {
-            throw new InvalidArgumentException('The action must be a 1-64 character lowercase ASCII machine identifier.');
-        }
+        $this->validateAction($action);
 
         $model = $this->newInstance();
         $model->setConnection($this->getConnectionName() ?? $subject->getConnectionName());
 
         return $model->newQuery()->where('subject_type', $subject->getMorphClass())
             ->where('subject_id', $subject->getKey())->where('action', $action);
+    }
+
+    private function validateAction(string $action): void
+    {
+        if (! preg_match('/\A[a-z0-9._:-]{1,64}\z/', $action)) {
+            throw new InvalidArgumentException('The action must be a 1-64 character lowercase ASCII machine identifier.');
+        }
     }
 
     /**
