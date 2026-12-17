@@ -49,7 +49,7 @@ trait HasDailyActivities
         $this->activityForQuery($query);
 
         return $query->whereHas('dailyActivities', function (Builder $activities) use ($action, $start, $end): void {
-            $activities->markedBetween($action, $start, $end);
+            $activities->scopes(['markedBetween' => [$action, $start, $end]]);
         });
     }
 
